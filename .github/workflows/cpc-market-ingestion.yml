@@ -24,7 +24,10 @@ concurrency:
 
 jobs:
   ingest:
-    runs-on: ubuntu-latest
+    # Épinglé : depuis le 16/11/2026, ubuntu-latest pointe vers Ubuntu 26.04,
+    # que Playwright 1.55 ne prend pas en charge (« Playwright does not support
+    # chromium on ubuntu26.04-x64 »). Le dernier passage réussi tournait sur 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       PYTHONPATH: .
