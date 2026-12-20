@@ -387,34 +387,55 @@ def _navigation_variants(url: str) -> list[str]:
     return variants
 
 
-async def _navigate_cpc(page: Any, url: str, timeout_ms: int = 20_000) -> None:
+async def _navigate_cpc(
+    page: Any,
+    url: str,
+    timeout_ms: int = 20_000,
+    retry_delays_s: tuple[float, ...] = (),
+) -> None:
     """Wait for the first document response, not every slow third-party asset.
 
     CPC is a JavaScript app: its API calls can continue after the document
     starts loading. Waiting for domcontentloaded on a congested server used to
     abort discovery even if the first response had already arrived.
+
+    The CPC server sometimes stops answering for a few minutes (no response at
+    all on either host). ``retry_delays_s`` spaces further rounds over both
+    hosts instead of lengthening each wait: one entry per extra round.
     """
     errors: list[str] = []
-    for candidate in _navigation_variants(url):
-        try:
-            await page.goto(candidate, wait_until="commit", timeout=timeout_ms)
-        except Exception as exc:
-            errors.append(
-                f"{candidate}: {type(exc).__name__}: {str(exc)[:160]}"
-            )
-            continue
-        # Best effort only. Extraction and XHR capture continue if loading hangs.
-        try:
-            await page.wait_for_load_state(
-                "domcontentloaded", timeout=7_000
-            )
-        except Exception:
-            pass
-        return
+    delays = (None, *retry_delays_s)
+    for round_index, delay in enumerate(delays, start=1):
+        if delay:
+            await asyncio.sleep(delay)
+        for candidate in _navigation_variants(url):
+            try:
+                await page.goto(
+                    candidate, wait_until="commit", timeout=timeout_ms
+                )
+            except Exception as exc:
+                errors.append(
+                    f"round {round_index}: {candidate}: "
+                    f"{type(exc).__name__}: {str(exc)[:160]}"
+                )
+                continue
+            # Best effort only. Extraction and XHR capture continue if loading
+            # hangs.
+            try:
+                await page.wait_for_load_state(
+                    "domcontentloaded", timeout=7_000
+                )
+            except Exception:
+                pass
+            return
     raise RuntimeError(
-        "CPC navigation unavailable (both public hosts tried): "
-        + " | ".join(errors)
+        f"CPC navigation unavailable ({len(delays)} round(s), both public "
+        "hosts tried): " + " | ".join(errors)
     )
+
+
+# Spaced over about four minutes: CPC outages seen in CI last a few minutes.
+INITIAL_NAVIGATION_RETRY_DELAYS_S: tuple[float, ...] = (60.0, 180.0)
 
 
 async def discover_cpc_source(
@@ -738,7 +759,9 @@ async def discover_cpc_source(
                 except Exception:
                     continue
 
-        await _navigate_cpc(page, url)
+        await _navigate_cpc(
+            page, url, retry_delays_s=INITIAL_NAVIGATION_RETRY_DELAYS_S
+        )
         await settle()
         page_title = await page.title()
         await collect_page_snapshot()
