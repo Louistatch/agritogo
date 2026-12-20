@@ -373,6 +373,53 @@ def _extract_script_endpoint_hints(script_text: str, base_url: str) -> list[str]
 
 
 
+class CpcSourceUnavailable(RuntimeError):
+    """The CPC website did not answer on any host, in any round.
+
+    Raised only for an outage of the source itself, never for a parsing or
+    code error, so the caller can treat it as an expected, temporary event.
+    """
+
+
+# Without any successful ingestion for this long, an outage is reported as a
+# failure: a short outage is expected, a lasting one needs a person.
+DEFAULT_STALE_ALERT_HOURS = 72.0
+
+
+def hours_since(timestamp: str, now: datetime) -> float:
+    """Hours elapsed since an ISO-8601 timestamp (Supabase format)."""
+    text = timestamp.strip().replace("Z", "+00:00")
+    match = re.match(r"^(.*T\d{2}:\d{2}:\d{2})(\.\d+)?(.*)$", text)
+    if match:
+        # Python 3.10 only accepts 3 or 6 fractional digits.
+        fraction = match.group(2) or ""
+        if fraction:
+            fraction = fraction[:7].ljust(7, "0")
+        text = match.group(1) + fraction + match.group(3)
+    then = datetime.fromisoformat(text)
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    return (now - then).total_seconds() / 3600.0
+
+
+def source_outage_exit_code(
+    hours_since_last_success: float | None,
+    stale_alert_hours: float = DEFAULT_STALE_ALERT_HOURS,
+) -> int:
+    """Exit code for a run that found the CPC source unreachable.
+
+    0 while the last successful ingestion is recent (or unknown, e.g. a
+    dry run without database access); 4 once data is older than the alert
+    threshold, so a lasting outage still fails the job.
+    """
+    if (
+        hours_since_last_success is not None
+        and hours_since_last_success > stale_alert_hours
+    ):
+        return 4
+    return 0
+
+
 def _navigation_variants(url: str) -> list[str]:
     """Try both canonical CPC hosts when one edge or redirect is unavailable."""
     variants = [url]
@@ -428,7 +475,7 @@ async def _navigate_cpc(
             except Exception:
                 pass
             return
-    raise RuntimeError(
+    raise CpcSourceUnavailable(
         f"CPC navigation unavailable ({len(delays)} round(s), both public "
         "hosts tried): " + " | ".join(errors)
     )

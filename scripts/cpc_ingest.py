@@ -17,7 +17,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from app.ingestion.cpc import discover_cpc_source, extract_from_discovery
+from app.ingestion.cpc import (
+    DEFAULT_STALE_ALERT_HOURS,
+    CpcSourceUnavailable,
+    discover_cpc_source,
+    extract_from_discovery,
+    hours_since,
+    source_outage_exit_code,
+)
 
 
 # SIM-CPC publie des prix au kilogramme. Le chemin « endpoint en cache » n'a pas la
@@ -51,6 +58,88 @@ def _quality_counts(observations: list[Any]) -> dict[str, int]:
             for item in observations
         ),
     }
+
+
+def _hours_since_last_successful_run() -> float | None:
+    """Age of the last successful SIM-CPC ingestion run, or None if unknown."""
+    from datetime import datetime, timezone
+
+    from app.database import get_db
+
+    rows = (
+        get_db()
+        .table("market_ingestion_runs")
+        .select("finished_at")
+        .eq("source", "SIM-CPC")
+        .in_("status", ["success", "partial"])
+        .order("finished_at", desc=True)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    if not rows or not rows[0].get("finished_at"):
+        return None
+    return hours_since(rows[0]["finished_at"], datetime.now(timezone.utc))
+
+
+def _report_source_outage(
+    args: argparse.Namespace,
+    acquisition_attempts: list[dict[str, Any]],
+    exc: CpcSourceUnavailable,
+    can_read_history: bool,
+) -> int:
+    """Handle a CPC outage: warn while data is recent, fail once it is stale.
+
+    The CPC website regularly stops answering for a while. Failing the job
+    each time sent an alert for an event nobody can act on. The run now ends
+    with a warning, unless no ingestion has succeeded for longer than
+    CPC_STALE_ALERT_HOURS (72 h by default): then it fails, so a lasting
+    outage is still reported.
+    """
+    acquisition_attempts.append({
+        "mode": "browser_discovery",
+        "error": str(exc)[:1000],
+    })
+    threshold = float(
+        os.getenv("CPC_STALE_ALERT_HOURS") or DEFAULT_STALE_ALERT_HOURS
+    )
+    hours: float | None = None
+    history_error: str | None = None
+    if can_read_history:
+        try:
+            hours = _hours_since_last_successful_run()
+        except Exception as history_exc:  # pragma: no cover - network
+            history_error = str(history_exc)[:300]
+    code = source_outage_exit_code(hours, threshold)
+    summary = {
+        "source": "SIM-CPC",
+        "source_url": args.url,
+        "status": "source_unavailable",
+        "acquisition": acquisition_attempts,
+        "last_success_hours_ago": (
+            None if hours is None else round(hours, 1)
+        ),
+        "stale_alert_hours": threshold,
+        "history_error": history_error,
+        "counts": _quality_counts([]),
+    }
+    _write_json(args.report, summary)
+    age = "inconnue" if hours is None else f"il y a {hours:.0f} h"
+    if code:
+        print(
+            "::error title=Source CPC indisponible depuis trop longtemps::"
+            f"Dernière ingestion CPC réussie : {age} "
+            f"(seuil {threshold:.0f} h). Dernière erreur : {str(exc)[:300]}",
+        )
+    else:
+        print(
+            "::warning title=Site CPC indisponible, passage reporté::"
+            f"Le site CPC n'a pas répondu ; dernière ingestion réussie : "
+            f"{age}. Le prochain passage planifié réessaiera.",
+        )
+    print(f"Report: {args.report}")
+    return code
 
 
 def main() -> int:
@@ -181,15 +270,23 @@ def main() -> int:
 
     # Recovery path: rediscover the front-end data contract.
     if not observations:
-        report = asyncio.run(
-            discover_cpc_source(
-                args.url,
-                browser_ws_endpoint=(
-                    os.getenv("CPC_BROWSER_WS_ENDPOINT") or None
+        try:
+            report = asyncio.run(
+                discover_cpc_source(
+                    args.url,
+                    browser_ws_endpoint=(
+                        os.getenv("CPC_BROWSER_WS_ENDPOINT") or None
+                    ),
+                    settle_seconds=args.settle_seconds,
                 ),
-                settle_seconds=args.settle_seconds,
-            ),
-        )
+            )
+        except CpcSourceUnavailable as exc:
+            return _report_source_outage(
+                args,
+                acquisition_attempts,
+                exc,
+                can_read_history=has_supabase and not args.dry_run,
+            )
         discovery_dict = report.to_dict()
         observations, extraction = extract_from_discovery(report)
         acquisition_attempts.append({
