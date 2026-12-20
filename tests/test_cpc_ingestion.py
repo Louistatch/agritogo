@@ -356,3 +356,98 @@ def test_navigation_recovers_after_domcontentloaded_timeout() -> None:
         _navigate_cpc(page, "https://www.cpc-togo.com/prixproduit")
     )
     assert page.committed
+
+
+class _UnreachableThenUpPage:
+    """Playwright-like page whose server answers only from a given call."""
+
+    def __init__(self, answer_from_call: int) -> None:
+        self.answer_from_call = answer_from_call
+        self.calls: list[str] = []
+
+    async def goto(self, url: str, wait_until: str, timeout: int) -> None:
+        """Time out until the server answers, like an unreachable CPC host."""
+        del timeout
+        assert wait_until == "commit"
+        self.calls.append(url)
+        if len(self.calls) < self.answer_from_call:
+            raise TimeoutError("simulated: no response")
+
+    async def wait_for_load_state(self, state: str, timeout: int) -> None:
+        """Document loads normally once the server answers."""
+        del state, timeout
+
+
+def test_navigation_retries_a_later_round_when_cpc_is_down(
+    monkeypatch,
+) -> None:
+    """Both hosts down in round 1, server back in round 2: no failure."""
+    import asyncio
+
+    from app.ingestion import cpc
+
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(cpc.asyncio, "sleep", fake_sleep)
+    page = _UnreachableThenUpPage(answer_from_call=3)
+    asyncio.run(
+        cpc._navigate_cpc(
+            page,
+            "https://www.cpc-togo.com/prixproduit",
+            retry_delays_s=(60.0, 180.0),
+        ),
+    )
+    assert page.calls == [
+        "https://www.cpc-togo.com/prixproduit",
+        "https://cpc-togo.com/prixproduit",
+        "https://www.cpc-togo.com/prixproduit",
+    ]
+    assert slept == [60.0]
+
+
+def test_navigation_still_fails_when_cpc_stays_down(monkeypatch) -> None:
+    """A lasting outage is reported, with every round in the message."""
+    import asyncio
+
+    import pytest
+
+    from app.ingestion import cpc
+
+    async def fake_sleep(delay: float) -> None:
+        del delay
+
+    monkeypatch.setattr(cpc.asyncio, "sleep", fake_sleep)
+    page = _UnreachableThenUpPage(answer_from_call=99)
+    with pytest.raises(RuntimeError, match=r"3 round\(s\)") as err:
+        asyncio.run(
+            cpc._navigate_cpc(
+                page,
+                "https://www.cpc-togo.com/prixproduit",
+                retry_delays_s=(60.0, 180.0),
+            ),
+        )
+    assert len(page.calls) == 6
+    assert "round 3: https://cpc-togo.com/prixproduit" in str(err.value)
+
+
+def test_navigation_without_retry_delays_tries_one_round(monkeypatch) -> None:
+    """Secondary page probes keep a single round, so they stay fast."""
+    import asyncio
+
+    import pytest
+
+    from app.ingestion import cpc
+
+    async def fake_sleep(delay: float) -> None:
+        raise AssertionError(f"unexpected sleep {delay}")
+
+    monkeypatch.setattr(cpc.asyncio, "sleep", fake_sleep)
+    page = _UnreachableThenUpPage(answer_from_call=99)
+    with pytest.raises(RuntimeError, match=r"1 round\(s\)"):
+        asyncio.run(
+            cpc._navigate_cpc(page, "https://www.cpc-togo.com/prixproduit"),
+        )
+    assert len(page.calls) == 2
