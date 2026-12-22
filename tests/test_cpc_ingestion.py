@@ -451,3 +451,51 @@ def test_navigation_without_retry_delays_tries_one_round(monkeypatch) -> None:
             cpc._navigate_cpc(page, "https://www.cpc-togo.com/prixproduit"),
         )
     assert len(page.calls) == 2
+
+
+def test_navigation_outage_raises_source_unavailable(monkeypatch) -> None:
+    """An unreachable site raises the dedicated outage error."""
+    import asyncio
+
+    import pytest
+
+    from app.ingestion import cpc
+
+    async def fake_sleep(delay: float) -> None:
+        del delay
+
+    monkeypatch.setattr(cpc.asyncio, "sleep", fake_sleep)
+    page = _UnreachableThenUpPage(answer_from_call=99)
+    with pytest.raises(cpc.CpcSourceUnavailable):
+        asyncio.run(
+            cpc._navigate_cpc(
+                page,
+                "https://www.cpc-togo.com/prixproduit",
+                retry_delays_s=(60.0,),
+            ),
+        )
+
+
+def test_hours_since_reads_supabase_timestamps() -> None:
+    """Supabase timestamps, with or without fractions, give the right age."""
+    from datetime import datetime, timezone
+
+    from app.ingestion.cpc import hours_since
+
+    now = datetime(2026, 12, 20, 13, 0, tzinfo=timezone.utc)
+    assert hours_since("2026-12-20T05:00:00+00:00", now) == 8.0
+    assert round(hours_since("2026-12-20T05:07:07.79387+00:00", now), 2) == (
+        7.88
+    )
+    assert hours_since("2026-12-19T13:00:00Z", now) == 24.0
+    assert hours_since("2026-12-20T12:00:00", now) == 1.0
+
+
+def test_short_outage_is_a_warning_and_lasting_outage_fails() -> None:
+    """Only a lasting outage, or no history at all being stale, fails."""
+    from app.ingestion.cpc import source_outage_exit_code
+
+    assert source_outage_exit_code(8.0, 72.0) == 0
+    assert source_outage_exit_code(72.0, 72.0) == 0
+    assert source_outage_exit_code(72.5, 72.0) == 4
+    assert source_outage_exit_code(None, 72.0) == 0
